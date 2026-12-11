@@ -12,6 +12,7 @@ import sys
 import time
 
 from .core import IndexedProfile, ProfileError, Session, blocks, run_session
+from .update import publish_update
 
 
 def same(a, b):
@@ -49,6 +50,15 @@ def opened(path, stack, seekable=False, role='input'):
         os.close(fd)
         raise
     return stack.enter_context(stream)
+
+
+def open_input(path, stack, role):
+    try:
+        return opened(path, stack, role=role)
+    except ProfileError as error:
+        if error.category == 'input-file-type':
+            raise ProfileError('input-file-type', role) from error
+        raise
 
 
 def test_barrier():
@@ -153,6 +163,15 @@ def check_pack(stream, result):
 def execute(args):
     with contextlib.ExitStack() as stack:
         mode = args.mode
+        if mode == 'update':
+            service = open_input(args.service, stack, 'service')
+            donor = open_input(args.donor, stack, 'donor')
+
+            def produce(target):
+                return publish_update(service, donor, args.name, target.write)
+
+            return atomic_output(args.output, [os.fstat(item.fileno()) for item in (service, donor)],
+                                 produce, check_bytes)
         if mode in ('tag', 'apply'):
             indexed = opened(args.pack, stack, seekable=True)
             profile = IndexedProfile(indexed)
@@ -188,6 +207,11 @@ def parser():
             command.add_argument('input')
         if mode in ('encode', 'decode', 'apply'):
             command.add_argument('-o', '--output', required=True)
+    command = sub.add_parser('update')
+    command.add_argument('service')
+    command.add_argument('donor')
+    command.add_argument('name')
+    command.add_argument('-o', '--output', required=True)
     return root
 
 

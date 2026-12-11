@@ -8,6 +8,7 @@ python3 -B -m indexed_color_profiles decode profile.icp -o output.icr
 python3 -B -m indexed_color_profiles verify profile.icp
 python3 -B -m indexed_color_profiles tag profile.icp root
 python3 -B -m indexed_color_profiles apply profile.icp root rgb.bin -o result.bin
+python3 -B -m indexed_color_profiles update service.icp donor.icp update -o merged.icp
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/icp-report
 ```
@@ -56,6 +57,10 @@ with open('profile.icp', 'rb', buffering=0) as source:
 `Session` 的 `feed(bytes)` 接受任意切块，`finish()` 确认 EOF 并回传摘要，`close()` 丢弃当前会话，`reset(write=…, on_tag=…)` 释放旧暂存和解析状态并开始新流。无 `write` 时计算产物长度与摘要，丢弃产物。写入回调返回已消费字节数，短写自动续写，零进度报错。回调同步执行以提供背压，调用者负责让回调在有限时间内返回。解码 `on_tag(name, tag)` 在当前正文校验后收到标签，整流成功以 `finish()` 返回为准。编码在原始流和全图验证之后才向接收器发包。解码与样本接收器可能收到尚待提交的前缀。会话发生输入、回调、重入或 I/O 错误后进入失败状态，继续处理须 reset。实例之间状态独立，同一实例由单调用者串行驱动。
 
 CLI 发布在调用者控制的本地父目录中执行，通过保留文件名 `.icp-<目标文件名的 SHA-256>.lock` 和 `.part` 协调合作进程。锁保持至操作结束，随后由系统释放，锁文件保留以维持 inode 身份。输出目标必须是普通文件或尚未创建，拒绝符号链接和与输入 inode 相同的目标。持锁后核对暂存名称、类型、属主、独占链接、权限和输入身份再回收残留，调用者应保留该命名空间供组件专用。暂存经正式全验或长度与摘要读回后同步，然后原子替换和同步父目录。替换之前失败保留旧文件或原缺席状态。目录同步失败返回 `publication-unconfirmed`，此时可重新读出目标并比对预期 SHA-256，待文件系统可用后重新提交。测试用双 FD 屏障位于同步暂存与替换之间，只有显式设置 `ICP_TEST_BARRIER` 才启用并在十秒后退出。
+
+## 管线更新
+
+`update 在役包 供体包 名称 -o 目标` 把供体包中被选管线的语义迁入在役包并发布标准 ICP1。两份输入都按全验路径完整校验，未被选中的正文、包尾摘要或引用图有问题同样拒绝；输入错误以 `service` 或 `donor` 角色报告既有类别和包内零基偏移。产物中被选名称按供体同名管线求值，其余在役管线（包括调用过被选管线的入口）保持原语义；供体闭包的曲线与矩阵按内容去重，名称冲突改用最短可用内部名，不超过 32 个叶子操作的被选管线展开为单条管线，否则按原调用组织迁入。所有曲线在保持每个 u16 输入整数输出不变的前提下合并共线相邻段。构造结果先经完整校验再写入暂存，合法但超出 v1 限额的配置以 `output` 角色的容量类别（如 `point-budget`、`tag-count`）拒绝。暂存、锁、原子替换、目录同步及失败保留旧目标等行为与既有写入命令一致；更新除暂存外不新建临时数据文件，各次 I/O 不超过 16 KiB，两份主夹具的暂存峰值不超过 2,468 字节。
 
 ## 资源与实测
 
