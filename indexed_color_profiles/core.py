@@ -9,11 +9,22 @@ import zlib
 from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import groupby
+from operator import itemgetter
 
 BLOCK = 16384
 LIMIT = 8 << 20
 DIRECTORY = 256 * 45
 NAME = re.compile(rb'[a-z0-9-]{1,31}')
+BODY_SIZES = (0, 8192, 8192, 4096)
+FRAME = struct.Struct('<B3sBI')
+MATRIX = struct.Struct('<9i')
+POINT_COUNT = struct.Struct('<H')
+POINT = struct.Struct('<HH')
+RUN = struct.Struct('<HHH')
+INDEX = struct.Struct('<H')
+COUNTER = struct.Struct('<B')
+TRIPLE = struct.Struct('<3H')
+WIDE = struct.Struct('<BI')
 
 
 def pack(fmt, *values):
@@ -31,8 +42,11 @@ class ProfileError(ValueError):
 
 
 class Cursor:
+    __slots__ = ('data', 'size', 'role', 'base', 'pos')
+
     def __init__(self, data, role, base):
         self.data, self.role, self.base, self.pos = data, role, base, 0
+        self.size = len(data)
 
     def fail(self, category, pos=None):
         raise ProfileError(category, self.role, self.base + (self.pos if pos is None else pos))
@@ -40,16 +54,26 @@ class Cursor:
     def take(self, size):
         start = self.pos
         self.pos += size
-        if self.pos > len(self.data):
-            self.fail('field-boundary', len(self.data))
+        if self.pos > self.size:
+            self.fail('field-boundary', self.size)
         return self.data[start:self.pos]
 
     def fields(self, fmt):
         return unpack(fmt, self.take(struct.calcsize('<' + fmt)))
 
+    def typed(self, structure):
+        start = self.pos
+        self.pos += structure.size
+        if self.pos > self.size:
+            self.fail('field-boundary', self.size)
+        return structure.unpack_from(self.data, start)
+
     def name(self):
         start = self.pos
-        size, = self.fields('B')
+        size = self.data[self.pos] if self.pos < self.size else self.take(1)[0]
+        self.pos += 1
+        if self.pos > self.size:
+            self.fail('field-boundary', self.size)
         if not 1 <= size <= 31:
             self.fail('name', start)
         value = self.take(size)
@@ -90,9 +114,9 @@ class Tag:
 
 
 def size_check(kind, size, cursor, pos):
-    if kind not in (1, 2, 3):
+    if not 1 <= kind <= 3:
         cursor.fail('type', pos - 1)
-    if not 1 <= size <= (4096 if kind == 3 else 8192):
+    if not 1 <= size <= BODY_SIZES[kind]:
         cursor.fail('body-size', pos)
 
 
@@ -128,9 +152,10 @@ def directory(head, data, checksum):
         previous = name
         position = c.pos
         kind, offset, length, crc = c.fields('BIII')
-        if kind not in (1, 2, 3):
+        if not 1 <= kind <= 3:
             c.fail('type', position)
-        size_check(kind, length, c, position + 5)
+        if not 1 <= length <= BODY_SIZES[kind]:
+            c.fail('body-size', position + 5)
         if offset != end:
             c.fail('span', position + 1)
         if length % 4 or end + length + 36 > LIMIT:
@@ -142,25 +167,26 @@ def directory(head, data, checksum):
 
 
 def body(entry, data, entries=None):
+    """Parse one body.  ``entries`` is the indexed name table when present."""
     indexed = entries is not None
     c = Cursor(data, 'pack' if indexed else 'raw', entry.offset)
     if indexed and zlib.crc32(data) != entry.crc:
         c.fail('body-crc', 0)
-    positions = []
+    positions_of = []
     if entry.kind == 1:
-        value = c.fields('9i')
+        value = c.typed(MATRIX)
     elif entry.kind == 2:
-        count, = c.fields('H')
+        count, = c.typed(POINT_COUNT)
         if not 2 <= count <= 1024:
             c.fail('point-count', 0)
         if indexed:
-            y, = c.fields('H')
+            y, = c.typed(POINT_COUNT)
             x = 0
             points = [(x, y)]
             previous = None
             while len(points) < count:
                 position = c.pos
-                repeat, dx, dy = c.fields('HHH')
+                repeat, dx, dy = c.typed(RUN)
                 if (not repeat or not dx or (dx, dy) == previous or
                         len(points) + repeat > count or x + repeat * dx > 65535 or y + repeat * dy > 65535):
                     c.fail('run', position)
@@ -168,39 +194,62 @@ def body(entry, data, entries=None):
                 points.extend((x + i * dx, y + i * dy) for i in range(1, repeat + 1))
                 x, y = points[-1]
         else:
-            points = [c.fields('HH') for _ in range(count)]
-            for i, ((x, y), (xx, yy)) in enumerate(zip(points, points[1:]), 1):
-                if x >= xx or y > yy:
+            points = [c.typed(POINT) for _ in range(count)]
+            previous = points[0]
+            for i, current in enumerate(points[1:], 1):
+                if previous[0] >= current[0] or previous[1] > current[1]:
                     c.fail('monotonicity', 2 + i * 4)
+                previous = current
         if points[0][0] != 0 or points[-1][0] != 65535:
             c.fail('endpoint', 0)
         value = tuple(points)
     else:
-        count, = c.fields('B')
+        count, = c.typed(COUNTER)
         if count > 32:
             c.fail('operation-count', 0)
         ops = []
+        names_of = entries
+        total = len(names_of) if indexed else 0
+        base = c.base
+        data_view = c.data
         for _ in range(count):
             start = c.pos
-            opcode, = c.fields('B')
-            if opcode not in (1, 2, 3):
+            opcode, = c.typed(COUNTER)
+            if opcode > 3:
                 c.fail('opcode', start)
-            names, offsets = [], []
-            for _ in range(3 if opcode == 2 else 1):
-                position = c.pos
-                offsets.append(c.base + position)
-                if indexed:
-                    index, = c.fields('H')
-                    if index >= len(entries):
-                        c.fail('index', position)
-                    names.append(entries[index].name)
+            if indexed:
+                if opcode == 2:
+                    at = c.pos
+                    indexes = c.typed(TRIPLE)
+                    if indexes[0] < total and indexes[1] < total and indexes[2] < total:
+                        names = [names_of[indexes[0]], names_of[indexes[1]], names_of[indexes[2]]]
+                    else:
+                        for step in range(3):
+                            if indexes[step] >= total:
+                                c.fail('index', at + 2 * step)
+                    positions_of.append((base + at, base + at + 2, base + at + 4))
                 else:
+                    at = c.pos
+                    index = INDEX.unpack_from(data_view, at)[0]
+                    c.pos += 2
+                    if c.pos > c.size:
+                        c.fail('field-boundary', c.size)
+                    if index >= total:
+                        c.fail('index', at)
+                    names = (names_of[index],)
+                    positions_of.append((base + at,))
+                ops.append((opcode, *names))
+            else:
+                positions = []
+                names = []
+                for step in range(3 if opcode == 2 else 1):
+                    positions.append(base + c.pos)
                     names.append(c.name())
-            ops.append((opcode, *names))
-            positions.append(tuple(offsets))
+                ops.append((opcode, *names))
+                positions_of.append(positions)
         value = tuple(ops)
     c.end(indexed)
-    return Tag(entry.kind, value, entry.offset), tuple(positions)
+    return Tag(entry.kind, value, entry.offset), tuple(positions_of)
 
 
 def serialize(tag, indices=None):
@@ -236,37 +285,213 @@ def plan(root, kinds, load, role, limit=512, *, closure=False):
         nonlocal cost
         tag, positions = load(name)
         active.add(name)
-        for (opcode, *names), offsets in zip(tag.data, positions):
-            cost += 1
-            if cost > limit:
-                raise ProfileError('operation-budget', role, offsets[0])
-            for target, offset in zip(names, offsets):
-                if target not in kinds:
-                    raise ProfileError('missing-reference', role, offset)
-                if kinds[target] != opcode:
-                    raise ProfileError('reference-type', role, offset)
+        if depth < 8:
+            for (opcode, *names), offsets in zip(tag.data, positions):
+                cost += 1
+                if cost > limit:
+                    raise ProfileError('operation-budget', role, offsets[0])
                 if opcode == 3:
+                    target, offset = names[0], offsets[0]
+                    if target not in kinds:
+                        raise ProfileError('missing-reference', role, offset)
+                    if kinds[target] != 3:
+                        raise ProfileError('reference-type', role, offset)
                     if target in active:
                         raise ProfileError('cycle', role, offset)
-                    if depth == 8:
-                        raise ProfileError('depth', role, offset)
                     visit(target, depth + 1)
-                elif closure:
-                    load(target)
-            if opcode != 3:
-                steps.append((opcode, names))
+                else:
+                    seen = set()
+                    for target, offset in zip(names, offsets):
+                        if target not in kinds:
+                            raise ProfileError('missing-reference', role, offset)
+                        if kinds[target] != opcode:
+                            raise ProfileError('reference-type', role, offset)
+                        if closure and target not in seen:
+                            seen.add(target)
+                            load(target)
+                    steps.append((opcode, names))
+        else:
+            for (opcode, *names), offsets in zip(tag.data, positions):
+                cost += 1
+                if cost > limit:
+                    raise ProfileError('operation-budget', role, offsets[0])
+                for target, offset in zip(names, offsets):
+                    if target not in kinds:
+                        raise ProfileError('missing-reference', role, offset)
+                    if kinds[target] != opcode:
+                        raise ProfileError('reference-type', role, offset)
+                    if opcode == 3:
+                        if target in active:
+                            raise ProfileError('cycle', role, offset)
+                        raise ProfileError('depth', role, offset)
+                    if closure:
+                        load(target)
+                if opcode != 3:
+                    steps.append((opcode, names))
         active.remove(name)
 
     visit(root, 0)
     return cost, steps
 
 
-def validate_graph(kinds, pipelines, role):
-    total = 0
+def _pipeline_edges(kinds, pipelines):
+    """Map each pipeline tag to the pipeline tags it may recurse into."""
+    edges = {}
     for name, kind in kinds.items():
-        if kind == 3:
-            cost, _ = plan(name, kinds, pipelines.__getitem__, role, min(512, 131072 - total))
-            total += cost
+        if kind != 3:
+            continue
+        tag, _ = pipelines[name]
+        edges[name] = [names[0] for opcode, *names in tag.data
+                       if opcode == 3 and kinds.get(names[0]) == 3]
+    return edges
+
+
+def _cyclic_pipelines(edges):
+    """Names whose reachable call graph contains a cycle.
+
+    Every node on the DFS stack segment closed by a back edge belongs to a
+    cycle; a reverse sweep then also marks all callers that can reach one.
+    """
+    white, gray, black = 0, 1, 2
+    color = {}
+    on_cycle = set()
+    reverse = {name: [] for name in edges}
+    for name, targets in edges.items():
+        for target in targets:
+            reverse[target].append(name)
+    for start in edges:
+        if color.get(start, white) != white:
+            continue
+        stack = [start]
+        path = {start: 0}
+        color[start] = gray
+        work = [(start, iter(edges[start]))]
+        while work:
+            node, calls = work[-1]
+            advanced = False
+            for child in calls:
+                state = color.get(child, white)
+                if state == white:
+                    color[child] = gray
+                    path[child] = len(stack)
+                    stack.append(child)
+                    work.append((child, iter(edges[child])))
+                    advanced = True
+                    break
+                if state == gray:
+                    on_cycle.update(stack[path[child]:])
+            if not advanced:
+                color[node] = black
+                del path[node]
+                stack.pop()
+                work.pop()
+    if not on_cycle:
+        return on_cycle
+    pending = list(on_cycle)
+    while pending:
+        node = pending.pop()
+        for parent in reverse[node]:
+            if parent not in on_cycle:
+                on_cycle.add(parent)
+                pending.append(parent)
+    return on_cycle
+
+
+def validate_graph(kinds, pipelines, role):
+    """Check the whole reference graph within the per-root operation budgets.
+
+    Shared sub-pipelines are expanded once per (name, entry depth) and the
+    cached cost is reused, so a repeated call costs a dictionary lookup
+    instead of a fresh expansion.  Roots that can reach a cycle keep the
+    original exact traversal, which the 512-operation budget already bounds.
+    """
+    roots = [name for name, kind in kinds.items() if kind == 3]
+    if not roots:
+        return
+    cyclic = _cyclic_pipelines(_pipeline_edges(kinds, pipelines))
+    cap = 513
+    memo = {}
+
+    def compiled(name, depth):
+        key = (name, depth)
+        cached = memo.get(key)
+        if cached is not None:
+            return cached
+        tag, positions = pipelines[name]
+        cost, error = 0, None
+        for operation, offsets in zip(tag.data, positions):
+            opcode, *names = operation
+            cost += 1
+            failure = None
+            if opcode == 3:
+                target, offset = names[0], offsets[0]
+                if target not in kinds:
+                    failure = ('missing-reference', offset)
+                elif kinds[target] != 3:
+                    failure = ('reference-type', offset)
+                elif depth == 8:
+                    failure = ('depth', offset)
+            else:
+                for target, offset in zip(names, offsets):
+                    if target not in kinds:
+                        failure = ('missing-reference', offset)
+                        break
+                    if kinds[target] != opcode:
+                        failure = ('reference-type', offset)
+                        break
+            if failure is not None:
+                error = (cost, *failure)
+                break
+            if opcode == 3:
+                child_cost, child_error = compiled(names[0], depth + 1)
+                if child_error is not None:
+                    ordinal = cost + child_error[0]
+                    if ordinal <= cap:
+                        error = (ordinal, child_error[1], child_error[2])
+                    else:
+                        cost = cap
+                    break
+                cost += child_cost
+                if cost >= cap:
+                    cost = cap
+                    break
+        result = (cost, error)
+        memo[key] = result
+        return result
+
+    def locate(name, depth, ordinal):
+        tag, positions = pipelines[name]
+        cost = 0
+        for operation, offsets in zip(tag.data, positions):
+            opcode, *names = operation
+            cost += 1
+            if cost == ordinal:
+                return offsets[0]
+            if opcode == 3:
+                child_cost, _ = compiled(names[0], depth + 1)
+                if cost + child_cost < ordinal:
+                    cost += child_cost
+                    continue
+                return locate(names[0], depth + 1, ordinal - cost)
+        raise AssertionError('operation ordinal outside expansion')
+
+    total = 0
+    for name in roots:
+        limit = min(512, 131072 - total)
+        if name in cyclic:
+            cost, _ = plan(name, kinds, pipelines.__getitem__, role, limit)
+        else:
+            cost, error = compiled(name, 0)
+            if error is not None:
+                ordinal, category, offset = error
+                if ordinal <= limit:
+                    raise ProfileError(category, role, offset)
+                offset = locate(name, 0, limit + 1)
+                raise ProfileError('operation-budget', role, offset)
+            if cost > limit:
+                offset = locate(name, 0, limit + 1)
+                raise ProfileError('operation-budget', role, offset)
+        total += cost
 
 
 def round_ratio(numerator, denominator):
@@ -352,6 +577,7 @@ class IndexedProfile:
             raise ProfileError('trailing', 'pack', end + 36)
         self.index = {e.name: e for e in self.entries}
         self.kinds = {e.name: e.kind for e in self.entries}
+        self.names = [e.name for e in self.entries]
 
     def prepare(self, name, pipeline=False):
         if name not in self.index:
@@ -366,7 +592,8 @@ class IndexedProfile:
             if key not in cache:
                 entry = self.index[key]
                 self.stream.seek(entry.offset)
-                result = body(entry, exact(self.stream, entry.size, entry.offset, 'pack'), self.entries)
+                result = body(entry, exact(self.stream, entry.size, entry.offset, 'pack'),
+                              self.names)
                 if entry.kind == 2:
                     points += len(result[0].data)
                     if points > 65536:
@@ -535,6 +762,7 @@ class Session:
         if indexed:
             digest.update(head + data + crc)
         with (nullcontext() if indexed else tempfile.TemporaryFile()) as spool:
+            names = [entry.name for entry in entries]
             for index in range(count):
                 if indexed:
                     entry = entries[index]
@@ -555,8 +783,9 @@ class Session:
                         c.fail('stream-size', size + 2)
                     entry = Entry(name, kind, self.offset, length)
                     entries.append(entry)
+                    names.append(name)
                 data = yield entry.size
-                tag, positions = body(entry, data, entries if indexed else None)
+                tag, positions = body(entry, data, names if indexed else None)
                 kinds[entry.name] = entry.kind
                 if entry.kind == 2:
                     points += len(tag.data)
@@ -567,7 +796,7 @@ class Session:
                 if indexed:
                     digest.update(data)
                     raw = serialize(tag)
-                    self.emit(name_bytes(entry.name) + pack('BI', entry.kind, len(raw)) + raw)
+                    self.emit(name_bytes(entry.name) + WIDE.pack(entry.kind, len(raw)) + raw)
                     if self.on_tag is not None:
                         self.on_tag(entry.name, tag)
                         if self.error:

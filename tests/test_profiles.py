@@ -2,13 +2,17 @@ import io
 import os
 import pathlib
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
+from hashlib import sha256
 
 from indexed_color_profiles import IndexedProfile, ProfileError, Session, run_session
-from indexed_color_profiles.core import evaluate, round_ratio, write_all
+from indexed_color_profiles.core import Tag, evaluate, round_ratio, serialize, write_all
 from oracle import container, evaluate as oracle, raw, read_pack
 
 MATRIX = (32768, -32768, 0, 0, 0, 0, 0, 0, 0)
@@ -28,6 +32,71 @@ def convert(mode, data, width=13, **kwargs):
         with_output.feed(data[off:off + width])
     with_output.finish()
     return output.getvalue()
+
+
+IDENTITY = (65536, 0, 0, 0, 65536, 0, 0, 0, 65536)
+CALIBRATION = {'m': (1, IDENTITY), 'z': (3, ((1, 'm'),) * 31)}
+CALIBRATION.update({f'p{index:03d}': (3, ((3, 'z'),) * 16) for index in range(254)})
+CALIBRATION_RAW = raw(CALIBRATION)
+
+
+def pack_from_bodies(bodies):
+    """Assemble ICP1 from {name: (kind, body)} using the v1 directory rules."""
+    directory = bytearray()
+    offset = 14 + sum(len(name) + 14 for name in bodies)
+    for name, (kind, data) in sorted(bodies.items()):
+        directory.extend(bytes([len(name)]) + name.encode() + bytes([kind]) +
+                         offset.to_bytes(4, 'little') + len(data).to_bytes(4, 'little') +
+                         zlib.crc32(data).to_bytes(4, 'little'))
+        offset += len(data)
+    head = b'ICP1' + len(bodies).to_bytes(2, 'little') + len(directory).to_bytes(4, 'little') + directory
+    data = head + zlib.crc32(head).to_bytes(4, 'little') + b''.join(
+        body for _, (_, body) in sorted(bodies.items())) + b'ICE1'
+    return data + sha256(data).digest()
+
+
+def calibration_pack():
+    """Reference ICP1 bytes for the calibration fixture, written independently."""
+    names = sorted(CALIBRATION)
+    index = {name: position for position, name in enumerate(names)}
+    bodies = {}
+    for name in names:
+        kind, value = CALIBRATION[name]
+        if kind == 1:
+            data = b''.join(int(x).to_bytes(4, 'little', signed=True) for x in value)
+        elif kind == 2:
+            data = len(value).to_bytes(2, 'little') + b''.join(
+                int(x).to_bytes(2, 'little') + int(y).to_bytes(2, 'little') for x, y in value)
+        else:
+            data = bytearray([len(value)])
+            for opcode, *args in value:
+                data.append(opcode)
+                for arg in args:
+                    data.extend(index[arg].to_bytes(2, 'little'))
+            data += bytes(-len(data) % 4)
+            data = bytes(data)
+        bodies[name] = (kind, data)
+    return pack_from_bodies(bodies)
+
+
+def calibration_bad():
+    """The calibration raw stream and ICP1 plus one trailing self-call in p253."""
+    tags = dict(CALIBRATION)
+    tags['p253'] = (3, ((3, 'z'),) * 16 + ((3, 'p253'),))
+    indices = {name: position for position, name in enumerate(sorted(tags))}
+    bodies = {name: (kind, serialize(Tag(kind, value, 0), indices))
+              for name, (kind, value) in tags.items()}
+    return raw(tags), pack_from_bodies(bodies)
+
+
+def streaming(mode, data, chunk, **kwargs):
+    session = Session(mode, **kwargs)
+    try:
+        for off in range(0, len(data), chunk):
+            session.feed(data[off:off + chunk])
+        return session.finish()
+    except ProfileError as error:
+        return str(error)
 
 
 class CodecTests(unittest.TestCase):
@@ -214,6 +283,135 @@ class CodecTests(unittest.TestCase):
             output.unlink()
             output.hardlink_to(path)
             self.assertIn(b'input-output-alias', cli('decode', str(path), '-o', str(output)).stderr)
+
+
+class SharedGraphTests(unittest.TestCase):
+    """Regression coverage for the cached whole-graph expansion."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pack = calibration_pack()
+        cls.bad_raw, cls.bad_pack = calibration_bad()
+
+    def test_frozen_bytes_and_receiver_flow(self):
+        self.assertEqual(len(CALIBRATION_RAW), 15136)
+        self.assertEqual(len(self.pack), 17992)
+        self.assertEqual(sha256(CALIBRATION_RAW).hexdigest(),
+                         'a8e8e84cda67a6420d9c9aa827873852943ebde8c3dba3bd950f1ff723733723')
+        self.assertEqual(sha256(self.pack).hexdigest(),
+                         '25085c311b14aa79d03eb485428260211c8a7c0ccd5fe809b4294b2158cb2197')
+        self.assertEqual(read_pack(self.pack), CALIBRATION)
+        for width in (1, 2, 7, 128, 16384):
+            self.assertEqual(convert('encode', CALIBRATION_RAW, width), self.pack)
+            self.assertEqual(convert('decode', self.pack, width), CALIBRATION_RAW)
+        summary = run_session(Session('decode'), io.BytesIO(self.pack))
+        self.assertEqual(summary, {'scope': 'full', 'tags': 256, 'points': 0,
+                                   'sha256': sha256(CALIBRATION_RAW).hexdigest(),
+                                   'input_sha256': sha256(self.pack).hexdigest(),
+                                   'bytes': len(CALIBRATION_RAW)})
+        profile = IndexedProfile(io.BytesIO(self.pack))
+        selected = profile.tag('p253')
+        self.assertEqual((selected['type'], selected['scope'], selected['tags']), (3, 'closure', 3))
+        self.assertEqual(len(selected['data']), 16)
+        self.assertEqual(profile.evaluate('p253', (0, 32768, 65535)), (0, 32768, 65535))
+        output = io.BytesIO()
+        applied = run_session(Session('apply', write=output.write, profile=profile, name='p253'),
+                              io.BytesIO(struct.pack('<HHH', 0, 32768, 65535)))
+        self.assertEqual(output.getvalue(), struct.pack('<HHH', 0, 32768, 65535))
+        self.assertEqual((applied['samples'], applied['operations'], applied['tags']), (1, 512, 3))
+
+    def test_budget_error_before_graph_structure(self):
+        for chunk in (1, 3, 13, 4096, 16384, 1 << 20):
+            self.assertEqual(streaming('encode', self.bad_raw, chunk),
+                             'operation-budget raw 15036')
+            self.assertEqual(streaming('decode', self.bad_pack, chunk),
+                             'operation-budget pack 17858')
+
+    def test_shared_depth_and_partial_errors(self):
+        matrix = (1, IDENTITY)
+
+        def levels(count):
+            tags = {'m': matrix, 'x0': (3, ())}
+            for index in range(1, count + 1):
+                tags[f'x{index}'] = (3, ((3, f'x{index - 1}'),))
+            tags['root'] = (3, ((3, f'x{count}'),))
+            tags['other'] = (3, ((3, f'x{count - 1}'),))
+            return tags
+        self.assertIsInstance(streaming('encode', raw(levels(7)), 16384), dict)
+        self.assertEqual(streaming('encode', raw(levels(8)), 16384), 'depth raw 99')
+        later = {'m': matrix, 'p': (3, ((1, 'm'),)), 'q': (3, ((3, 'p'), (3, 'p'), (1, 'p')))}
+        self.assertEqual(streaming('encode', raw(later), 16384), 'reference-type raw 75')
+        unused = {'m': matrix, 'ok': (3, ((1, 'm'),)), 'bad': (3, ((3, 'nope'),))}
+        self.assertEqual(streaming('encode', raw(unused), 16384), 'missing-reference raw 17')
+        cyclic = {'m': matrix, 'a': (3, ((3, 'b'), (1, 'm'))), 'b': (3, ((3, 'a'),))}
+        self.assertEqual(streaming('encode', raw(cyclic), 16384), 'cycle raw 29')
+
+    def test_operation_budget_boundaries(self):
+        matrix = (1, IDENTITY)
+        tags = {'m': matrix, 'a': (3, ((1, 'm'),) * 31)}
+        tags.update({f'r{index:03d}': (3, ((3, 'a'),) * 16) for index in range(16)})
+        self.assertIsInstance(streaming('encode', raw(tags), 16384), dict)
+        tags['zz'] = (3, ((3, 'a'),) * 17)
+        self.assertEqual(streaming('encode', raw(tags), 16384), 'operation-budget raw 1152')
+        tags['zz'] = (3, ((1, 'm'),) * 32)
+        self.assertIsInstance(streaming('encode', raw(tags), 16384), dict)
+        tags['zz'] = (3, ((1, 'm'),) * 33)
+        self.assertEqual(streaming('encode', raw(tags), 16384), 'operation-count raw 1102')
+
+    def test_bad_flags_and_reset_reuse(self):
+        session = Session('encode')
+        try:
+            session.feed(self.bad_raw)
+            session.finish()
+        except ProfileError as error:
+            self.assertEqual(str(error), 'operation-budget raw 15036')
+        self.assertEqual(session.state, 'failed')
+        with self.assertRaisesRegex(ProfileError, 'session-failed'):
+            session.feed(b'')
+        session.reset()
+        self.assertEqual(session.state, 'open')
+        session.feed(CALIBRATION_RAW)
+        self.assertEqual(session.finish()['tags'], 256)
+        session.reset()
+        output = io.BytesIO()
+        session.reset(write=output.write)
+        session.feed(b'ICR1')
+        session.feed(CALIBRATION_RAW[4:])
+        self.assertEqual(session.finish()['sha256'], sha256(self.pack).hexdigest())
+        self.assertEqual(output.getvalue(), self.pack)
+
+    def test_cli_publish_readback_and_pinned_offsets(self):
+        def cli(*args, data=b''):
+            return subprocess.run([sys.executable, '-B', '-m', 'indexed_color_profiles', *args],
+                                  input=data, capture_output=True, timeout=60)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            good, bad = root / 'good.icp', root / 'bad.icp'
+            bad_raw = root / 'bad.icr'
+            bad_raw.write_bytes(self.bad_raw)
+            self.assertEqual(cli('encode', str(bad_raw), '-o', str(bad)).returncode, 1)
+            self.assertIn(b'operation-budget raw 15036', cli('encode', str(bad_raw), '-o', str(bad)).stderr)
+            self.assertFalse(bad.exists())
+            encoded = cli('encode', '-', '-o', str(good), data=CALIBRATION_RAW)
+            self.assertEqual(encoded.returncode, 0)
+            summary = __import__('json').loads(encoded.stdout)
+            self.assertEqual((summary['tags'], summary['bytes']),
+                             (256, len(self.pack)))
+            self.assertEqual(good.read_bytes(), self.pack)
+            verified = cli('verify', str(good))
+            self.assertEqual(verified.returncode, 0)
+            self.assertEqual(__import__('json').loads(verified.stdout)['tags'], 256)
+            decoded = root / 'roundtrip.icr'
+            self.assertEqual(cli('decode', str(good), '-o', str(decoded)).returncode, 0)
+            self.assertEqual(decoded.read_bytes(), CALIBRATION_RAW)
+            tagged = cli('tag', str(good), 'p253')
+            self.assertEqual(__import__('json').loads(tagged.stdout)['tags'], 3)
+            samples = root / 'samples.bin'
+            samples.write_bytes(struct.pack('<HHH', 0, 32768, 65535))
+            result = root / 'result.bin'
+            self.assertEqual(cli('apply', str(good), 'p253', str(samples), '-o', str(result)).returncode, 0)
+            self.assertEqual(result.read_bytes(), samples.read_bytes())
 
 
 if __name__ == '__main__':
